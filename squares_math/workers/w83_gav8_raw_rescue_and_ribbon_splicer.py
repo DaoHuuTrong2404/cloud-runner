@@ -2,31 +2,13 @@
 """
 Wave 83 — Raw `santa_ga` v8 Rescue (`polish_ga_safe`), Piecewise Diagonal-Ribbon Splicer (`k^2+1 / k^2+2`),
 and Exhaustive Generalized Two-Band Transplant Compactor + `UnlockedHopper` (40 Shards, 160 Cores).
-
-Root-Cause Discoveries Exploited in Wave 83:
-  1. `polish_ga_safe` Fix for Large-`n` `fq_quench` Timeout Silent-Drop:
-     - In Wave 81 Shard 3 (`n = 904 UP_NM1_QUARANTINE`), `santa_ga` v8 genuinely certified an overlap-free
-       packing `Qw` at `s_best = 30.553905` (`-0.008985` below `cur[904] = 30.562890`, `dS = -0.000299`!),
-       and Shard 5 (`n = 401`) reached `20.534236`. However, `RE.run_fq_quench_args(..., timeout_s=14.0)`
-       timed out on `n = 904` (`rq = None`), dropping `Qw` before `polish_and_check` or `UnlockedHopper`!
-     - `polish_ga_safe` ALWAYS polishes and certifies `Q_ga` DIRECTLY BEFORE `fq_quench` (and raises
-       `fq_quench` timeout to `32s` with gentle `--loosen 1.00015`), guaranteeing zero dropped GA wins.
-     - Shard 0 replays W81 Shard 3's exact deterministic seed (`bseed = 8100039 + 3 * 10007`) on `n = 904`
-       with `polish_ga_safe` + `950s` of `UnlockedHopper` starting directly from `30.553905`!
-  2. D4-Equivariant Piecewise Diagonal-Ribbon + Pure-Column Splicer (`Shards 8..25`):
-     - Public `sq_engine.transplant` rejected all single-band packings (`len(tl) == 0` on the orthogonal axis)
-       and tapered bars (`ptp(tilt) > 2e-3`).
-     - Splicing `cur[842] -> 902 -> 901`, `cur[902] -> 964 -> 962`, `843 -> 785`, `786 -> 730`, `678 -> 626`,
-       `964 -> 902`, `965 -> 903` replaces naive upright `L-border` caps with full-height tilted ribbons!
-  3. Generalized Relaxed Two-Band `Compactor` Sweep (`Shards 26..39`):
-     - Sweeps all clean (`mg > -0.05`) relaxed (`ptp_size <= 1`, `tol_ptp <= 0.06`) two-band transplants
-       through `E.Compactor(Q).compact()` + Quarantined `santa_ga` v8 + `UnlockedHopper`.
 """
 
 from __future__ import annotations
 
 import argparse
 from concurrent.futures import ProcessPoolExecutor, as_completed, TimeoutError
+import json
 import math
 import os
 import sys
@@ -42,7 +24,6 @@ for _k in (
     os.environ.setdefault(_k, "1")
 
 import numpy as np
-import pandas as pd
 from scipy.spatial import cKDTree
 
 warnings.filterwarnings("ignore")
@@ -58,8 +39,10 @@ import sq_engine as E
 import kink_polish_and_strip_lifts_w76 as kps
 import rust_engines as RE
 import w5b_2d_faultdp_gadgetq as f2d
+import w32a_fresh_basin_fast_hopper as w32a
 import bidir_transfer_w70 as btr
 import w51d_two_stage_del1_widehopper as w51d
+import w51r_residual_contact_continuation as w51r
 import w73a_exhaustive_nearband_lp_compactor_hopper as w73a
 import w78a_unscaled_hole_squeeze_basin_invasion_gav8 as w78a
 import w79a_large_trust_fixed_lp_dualwall_unlock_gav8 as w79a
@@ -67,6 +50,7 @@ import w81_unlocked_hopper_quarantined_basin_killshot as w81
 import w82_strict_subbox_tiptuck_quarantine_gav8 as w82
 
 
+# Shards 10..27 (18 dedicated Ribbon/Subbox shards!)
 RIBBON_SHARD_SPEC = [
     (901, [(842, "up"), (902, "del1"), (963, "down")], 1),
     (901, [(902, "del1"), (842, "up"), (964, "down2")], 1),
@@ -84,7 +68,7 @@ RIBBON_SHARD_SPEC = [
     (963, [(902, "up"), (964, "del1"), (965, "del2")], 1),
     (677, [(678, "del1"), (730, "sub"), (731, "down")], 0),
     (577, [(626, "sub"), (578, "del1"), (627, "down")], 0),
-    (685, [(738, "sub"), (686, "del1"), (684, "up1")], 0),
+    (627, [(678, "sub"), (628, "del1"), (626, "up1")], 0),
     (738, [(793, "sub"), (739, "del1"), (737, "up1")], 0),
 ]
 
@@ -119,8 +103,10 @@ def extract_subboxes_for_target(
     cur: dict[int, tuple[float, np.ndarray]],
     tgt_n: int,
     max_cands: int = 3,
-) -> list[tuple[int, float, int, np.ndarray, list[tuple[str, float, np.ndarray]]]]:
-    """Find best `1..4`-miss same-`D` sub-box donors for `tgt_n` using `w82.build_tiptuck_candidates_for_crop`."""
+) -> list[
+    tuple[int, float, int, np.ndarray, np.ndarray, list[tuple[str, float, np.ndarray]]]
+]:
+    """Find best `1..4`-miss same-`D` sub-box donors for `tgt_n`."""
     K_t = math.isqrt(tgt_n)
     D_t = tgt_n - K_t * K_t
     L_tgt = cur[tgt_n][0]
@@ -161,14 +147,14 @@ def extract_subboxes_for_target(
                             )
         if best_c is not None:
             ck, sn, ox_b, oy_b, sL_b, ms_b = best_c
-            P_str, _, clamped = w82.build_tiptuck_candidates_for_crop(
+            P_str, P_unc, clamped = w82.build_tiptuck_candidates_for_crop(
                 cur[sn][1], tgt_n, ox_b, oy_b, sL_b, L_tgt
             )
-            found.append((ck, sn, sL_b, ms_b, P_str, clamped))
+            found.append((ck, sn, sL_b, ms_b, P_str, P_unc, clamped))
     found.sort(key=lambda z: z[0])
     return [
-        (sn, sL_b, ms_b, P_str, clamped)
-        for _, sn, sL_b, ms_b, P_str, clamped in found[:max_cands]
+        (sn, sL_b, ms_b, P_str, P_unc, clamped)
+        for _, sn, sL_b, ms_b, P_str, P_unc, clamped in found[:max_cands]
     ]
 
 
@@ -287,7 +273,6 @@ def generate_piecewise_ribbon_splices(
                     & (Pm[:, 1] > 0.5 * (y_L_cut + y_R_cut))
                 )
 
-                # Downward splice
                 Qdt = Pm.copy()
                 Qdt[above_L | above_R, 1] -= 1.0
                 Qdt[above_til, 1] -= dy_ab
@@ -304,7 +289,6 @@ def generate_piecewise_ribbon_splices(
                 Q2 = RE.normalize_to_origin(Q1[keep2])
                 out.append((f"down_b{len(ba)}", Q2))
 
-                # Upward splice
                 Qu = Pm.copy()
                 Qu[above_L | above_R, 1] += 1.0
                 Qu[above_til, 1] += dy_ab
@@ -436,7 +420,7 @@ def collect_clean_relaxed_transplants(
                 continue
             Q = RE.normalize_to_origin(b)
             m = len(Q)
-            if not (1 <= m <= 1000) or m not in cur:
+            if not (1 <= m <= 1000) or m not in cur or cur[m][1] is None:
                 continue
             S, mg = fast_side_and_min_gap(Q)
             diff = S - cur[m][0]
@@ -545,7 +529,7 @@ def build_ribbon_candidates_for_target(
                 )
         elif mode == "sub":
             crops = extract_subboxes_for_target(cur, tgt_n, max_cands=3)
-            for sn, sL_b, ms_b, P_str, clamped in crops:
+            for sn, sL_b, ms_b, P_str, _, clamped in crops:
                 strict_nbrs.append(P_str)
                 for c_tg, _, Qc_cl in clamped[:2]:
                     raw_n_cands.append((f"sub_{sn}_m{ms_b}_{c_tg}", Qc_cl))
@@ -557,35 +541,25 @@ def build_ribbon_candidates_for_target(
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("--base-csv", required=True)
-    ap.add_argument("--extra-npz-glob", default="")
-    ap.add_argument("--out-npz", required=True)
+    ap.add_argument("--union-npz", required=True)
+    ap.add_argument("--win-glob", action="append", default=[])
+    ap.add_argument("--frontier-json", required=True)
     ap.add_argument("--shard", type=int, default=0)
     ap.add_argument("--num-shards", type=int, default=40)
     ap.add_argument("--procs", type=int, default=4)
-    ap.add_argument("--max-minutes", type=float, default=30.5)
+    ap.add_argument("--budget-sec", type=int, default=1840)
+    ap.add_argument("--seed-off", type=int, default=6050000)
+    ap.add_argument("--out-npz", required=True)
     args = ap.parse_args()
 
     t0 = time.time()
-    deadline = t0 + args.max_minutes * 60.0
+    deadline = t0 + args.budget_sec
     os.makedirs(os.path.dirname(os.path.abspath(args.out_npz)), exist_ok=True)
 
-    df = pd.read_csv(args.base_csv)
-    cur = {}
-    for n_val, g in df.groupby("n", sort=False):
-        ni = int(n_val)
-        arr = g.sort_values("square_id")[["x", "y", "angle"]].to_numpy(dtype=np.float64)
-        cur[ni] = (RE.side_exact(arr), arr)
-    w51d.overlay_npz_glob(cur, args.extra_npz_glob)
-
-    for k in range(1, 32):
-        g_n = k * k
-        if g_n <= 1000 and g_n not in cur:
-            xs, ys = np.meshgrid(np.arange(k) + 0.5, np.arange(k) + 0.5)
-            cur[g_n] = (
-                float(k),
-                np.column_stack([xs.ravel(), ys.ravel(), np.zeros(g_n)]),
-            )
+    w32a.warm_numba()
+    cur, fresh, tot_score, _ = w51r.load_full_closed_frontier(
+        args.union_npz, args.win_glob
+    )
 
     wins: dict[int, tuple[float, np.ndarray, np.ndarray, np.ndarray]] = {}
     tot_ds = 0.0
@@ -630,11 +604,6 @@ def main():
     def polish_ga_safe(
         n: int, Q_ga: np.ndarray | None, tag: str, w_cnt: int, seed: int
     ):
-        """
-        CRITICAL FIX: Polish and record `Q_ga` DIRECTLY BEFORE `fq_quench`!
-        Never allow a `fq_quench` timeout (`rq is None`) or `--loosen` blowup on large `n`
-        to drop a genuine `santa_ga` v8 win!
-        """
         if Q_ga is None:
             return None
         Qp_raw, Sp_raw = polish_n(n, Q_ga, tag + "_raw", w_cnt, seed=seed)
@@ -666,61 +635,71 @@ def main():
     s = args.shard
 
     # =========================================================================
-    # ARM A: Shards 0..7 — W81 Proven Breakthrough Replay & Deepening (`polish_ga_safe`!)
+    # ARM A: Shards 0..9 — W81 & W82 Proven Breakthrough Replay & Near-Miss Killshots!
     # =========================================================================
-    if s < 8:
+    if s < 10:
         arm_a_specs = [
             (
                 904,
                 "UP_EXACT",
                 8100039 + 3 * 10007,
-            ),  # Shard 0: EXACT deterministic replay of W81 Shard 3 (`30.553905`!)
+            ),  # Shard 0: W81 Shard 3 replay (`30.553905` vs `30.555042`!)
             (
                 904,
-                "UP_ALT",
-                8300111,
-            ),  # Shard 1: Independent `UP_NM1_QUARANTINE` seed on `n = 904`
+                "SUB_EXACT",
+                5950000 + 1 * 11003,
+            ),  # Shard 1: W82 Shard 1 replay (`30.554637` raw + 900s Hopper!)
             (
-                904,
-                "SUB_965",
-                8300223,
-            ),  # Shard 2: `965 -> 904` strict 1-miss sub-box + `polish_ga_safe`
+                685,
+                "SUB_EXACT",
+                5950000 + 11 * 11003,
+            ),  # Shard 2: Full 30m `685 <- 738` (`+0.00398` in 440s in W82!)
             (
-                904,
-                "DOWN_CAV",
+                685,
+                "SUB_ALT",
                 8300337,
-            ),  # Shard 3: `905 -> 904` cavity + `polish_ga_safe`
+            ),  # Shard 3: Second independent 30m `685 <- 738` shard!
+            (
+                329,
+                "SUB_EXACT",
+                5950000 + 19 * 11003,
+            ),  # Shard 4: Full 30m `n = 329` (`dL = +0.000008` in W82!!)
+            (
+                492,
+                "SUB_EXACT",
+                5950000 + 35 * 11003,
+            ),  # Shard 5: Full 30m `n = 492` (`dL = +0.000102` in W82!!)
             (
                 401,
                 "UP_EXACT",
                 8100039 + 5 * 10007,
-            ),  # Shard 4: Replay + 800s extended `n = 401` (`20.534236` in W81!)
+            ),  # Shard 6: Full 30m `n = 401` (`20.534236` in W81 & W82!)
             (
                 234,
                 "DOWN_CAV",
                 8100039 + 0 * 10007,
-            ),  # Shard 5: `n = 234` (`+0.000116` in W81!) with 920s Hopper
+            ),  # Shard 7: Full 30m `n = 234` (`+0.000116` in W81!)
             (
                 849,
                 "UP_SUB",
                 8300661,
-            ),  # Shard 6: `n = 849` (`908 -> 849` strict sub-box + `848 -> 849`)
+            ),  # Shard 8: Full 30m `n = 849` (`908 -> 849` + `848 -> 849`)
             (
                 977,
                 "UP_EXACT",
                 8100039 + 27 * 10007,
-            ),  # Shard 7: Replay + extended `n = 977` (`+0.00697` in W81!)
+            ),  # Shard 9: Full 30m `n = 977` (`+0.00697` in W81!)
         ]
         n, mode_a, bseed = arm_a_specs[s]
         L0, P0 = cur[n]
         print(
-            f"[W83-ArmA s={s}/40] n={n} mode={mode_a} L0={L0:.8f} bseed={bseed}",
+            f"[W83-ArmA s={s}/40] score={tot_score:.10f} n={n} mode={mode_a} L0={L0:.8f} bseed={bseed}",
             flush=True,
         )
 
         ex = ProcessPoolExecutor(max_workers=args.procs)
         try:
-            if mode_a in ("UP_EXACT", "UP_ALT", "UP_SUB"):
+            if mode_a in ("UP_EXACT", "UP_SUB"):
                 Pm1 = cur[n - 1][1]
                 ins_cands = btr.insert_holes_candidates(
                     Pm1, P_n_own=P0, seed=bseed + 19, n_holes=4, n_target=2
@@ -765,7 +744,7 @@ def main():
                 n_big = n + 2 * K + 1
                 if n_big <= 1000 and cur[n_big][1] is not None:
                     if mode_a == "UP_SUB":
-                        for _, _, _, P_str, _ in extract_subboxes_for_target(
+                        for _, _, _, P_str, _, _ in extract_subboxes_for_target(
                             cur, n, max_cands=2
                         ):
                             nbr_up.insert(0, P_str)
@@ -831,50 +810,89 @@ def main():
                             f"  [W83 ArmA hop{b_idx + 1}] n={n:4d} trials={tru} wins={wu} best_dL={Sp_u - L0:+.6f}",
                             flush=True,
                         )
-            elif mode_a == "SUB_965":
+            elif mode_a in ("SUB_EXACT", "SUB_ALT"):
                 crops = extract_subboxes_for_target(cur, n, max_cands=3)
                 strict_nbrs = [c[3] for c in crops]
-                P_qin = crops[0][4][0][2]
-                Q_lp, _ = w79a.fixed_angle_large_trust_lp_compact(
-                    P_qin, rounds=26, init_trust=0.28
+                unclamped = [(RE.side_exact(c[4]), c[4]) for c in crops]
+                heal_jobs = []
+                for ci, (sn, sL_b, ms_b, _, _, cl_list) in enumerate(crops[:2]):
+                    for kj, (ctg, L_bx, Qc) in enumerate(cl_list):
+                        heal_jobs.append(
+                            (
+                                f"s{sn}_m{ms_b}_{ctg}",
+                                L_bx,
+                                L0,
+                                Qc,
+                                bseed + 31 + ci * 101 + kj * 17,
+                            )
+                        )
+                healed = []
+                futs_h = [ex.submit(w82.eval_tiptuck_heal_job, jb) for jb in heal_jobs]
+                try:
+                    for f in as_completed(futs_h, timeout=45.0):
+                        tg_h, Sh, Qh = f.result()
+                        if Qh is not None and math.isfinite(Sh):
+                            if Sh < cur[n][0] - 1e-9:
+                                Qh, Sh = polish_n(
+                                    n, Qh, f"sub_st1_{tg_h}", 0, seed=bseed + 173
+                                )
+                            healed.append((Sh, Qh))
+                except TimeoutError:
+                    w51d.terminate_pool(ex)
+                    ex = ProcessPoolExecutor(max_workers=args.procs)
+                healed.sort(key=lambda z: z[0])
+                unclamped.sort(key=lambda z: z[0])
+                P_qin = (
+                    healed[0][1] if healed else (unclamped[0][1] if unclamped else P0)
                 )
-                S_lp, ok_lp = RE.legal_side_if_valid(Q_lp, tol=1e-9)
-                if ok_lp:
-                    P_qin = Q_lp
-                else:
-                    P_qin = np.vstack(
-                        [strict_nbrs[0], [[crops[0][1] + 0.502, 0.502, 0.0]]]
-                    )
+                nbrs_q = list(strict_nbrs) + [x[1] for x in healed[1:3]]
+
                 Qw, Qc_ga, js = RE.run_santa_ga(
                     P_qin,
-                    nbr_packings=strict_nbrs,
+                    nbr_packings=nbrs_q,
                     seed=bseed + 3333,
-                    sec=820.0,
+                    sec=800.0,
                     islands=6,
                     pop=14,
                     offspring=28,
                     steps=125,
                     threads=args.procs,
-                    timeout_s=920.0,
+                    timeout_s=900.0,
                 )
                 print(
-                    f"  [W83 ArmA SUB965] n={n:4d} gens={js.get('gens', 0)} ga_wins={js.get('wins', 0)} s_best={js.get('s_best', 0):.6f}",
+                    f"  [W83 ArmA SUB] n={n:4d} gens={js.get('gens', 0)} ga_wins={js.get('wins', 0)} s_best={js.get('s_best', 0):.6f} (L0={L0:.6f})",
                     flush=True,
                 )
                 starts = []
-                for Q_ga, tg_ga in ((Qw, "sub965_win"), (Qc_ga, "sub965_champ")):
+                for Q_ga, tg_ga in ((Qw, "sub_win"), (Qc_ga, "sub_champ")):
                     rp = polish_ga_safe(n, Q_ga, tg_ga, js.get("wins", 0), bseed + 601)
                     if rp is not None:
                         starts.append(rp)
+                for Sh, Qh in healed[:2]:
+                    starts.append((Sh, Qh))
                 starts.sort(key=lambda z: z[0])
                 hop_in = [x[1] for x in starts[:2]] if starts else [P_qin]
-                rem_b = deadline - time.time() - 30.0
-                if rem_b >= 90.0:
+                for b_idx in range(2):
+                    rem_b = deadline - time.time() - 30.0
+                    if rem_b < 80.0:
+                        break
+                    sec_b = min(480.0, rem_b if b_idx == 1 else 0.52 * rem_b)
                     res_ub, tru, wu = w81.parallel_uninterrupted_hopper_burst(
-                        ex, n, hop_in, bseed + 60000, rem_b, deadline
+                        ex, n, hop_in, bseed + 60000 + b_idx * 29989, sec_b, deadline
                     )
                     if res_ub:
-                        polish_n(n, res_ub[0][4], "sub965_uhop", wu, seed=bseed + 911)
+                        Qp_u, Sp_u = polish_n(
+                            n,
+                            res_ub[0][4],
+                            f"sub_uhop{b_idx + 1}",
+                            wu,
+                            seed=bseed + 911,
+                        )
+                        hop_in = [Qp_u] + hop_in[:1]
+                        print(
+                            f"  [W83 ArmA SUB hop{b_idx + 1}] n={n:4d} trials={tru} wins={wu} best_dL={Sp_u - L0:+.6f}",
+                            flush=True,
+                        )
             else:
                 P1 = RE.normalize_to_origin(cur[n + 1][1])
                 nb_ids = w73a.select_nearband_indices(P1, max_cands=80)
@@ -894,9 +912,8 @@ def main():
                     ex = ProcessPoolExecutor(max_workers=args.procs)
                 cavs.sort(key=lambda z: z[0])
                 starts_c = [c[2] for c in cavs[:2]] if cavs else [P0]
-                hop1_sec = 920.0 if n == 234 else 580.0
                 res_b1, tr1, w1 = w81.parallel_uninterrupted_hopper_burst(
-                    ex, n, starts_c, bseed + 10000, hop1_sec, deadline
+                    ex, n, starts_c, bseed + 10000, 920.0, deadline
                 )
                 q_pool = [(r[0], r[4]) for r in res_b1[:2]] + [
                     (c[0], c[2]) for c in cavs[:2]
@@ -938,18 +955,18 @@ def main():
             w51d.terminate_pool(ex)
 
     # =========================================================================
-    # ARM B: Shards 8..25 — Piecewise Diagonal-Ribbon Splicer (`k^2+1 / k^2+2`)
+    # ARM B: Shards 10..27 — Piecewise Diagonal-Ribbon Splicer (`k^2+1 / k^2+2`)
     # =========================================================================
-    elif s < 26:
-        r_idx = s - 8
+    elif s < 28:
+        r_idx = s - 10
         tgt_n, spec_list, _ = RIBBON_SHARD_SPEC[r_idx]
         L0, P0 = cur[tgt_n]
-        bseed = 8310009 + s * 10007
+        bseed = args.seed_off + s * 10007
         raw_cands, strict_nbrs = build_ribbon_candidates_for_target(
             cur, tgt_n, spec_list
         )
         print(
-            f"[W83-ArmB-Ribbon s={s}/40] n={tgt_n} L0={L0:.8f} raw_cands={len(raw_cands)} strict_nbrs={len(strict_nbrs)}",
+            f"[W83-ArmB-Ribbon s={s}/40] score={tot_score:.10f} n={tgt_n} L0={L0:.8f} raw_cands={len(raw_cands)} strict_nbrs={len(strict_nbrs)}",
             flush=True,
         )
 
@@ -1047,16 +1064,16 @@ def main():
             w51d.terminate_pool(ex)
 
     # =========================================================================
-    # ARM C: Shards 26..39 — Generalized Relaxed Two-Band `Compactor` + Deep Search
+    # ARM C: Shards 28..39 — Generalized Relaxed Two-Band `Compactor` + Deep Search
     # =========================================================================
     else:
-        c_idx = s - 26
-        n_c_shards = 14
+        c_idx = s - 28
+        n_c_shards = 12
         all_rel = collect_clean_relaxed_transplants(cur)
         my_slice = all_rel[c_idx::n_c_shards]
-        bseed = 8350021 + s * 10007
+        bseed = args.seed_off + 500000 + s * 10007
         print(
-            f"[W83-ArmC-RelaxedTransplant s={s}/40] total_clean={len(all_rel)} slice={len(my_slice)}",
+            f"[W83-ArmC-RelaxedTransplant s={s}/40] score={tot_score:.10f} total_clean={len(all_rel)} slice={len(my_slice)}",
             flush=True,
         )
 
