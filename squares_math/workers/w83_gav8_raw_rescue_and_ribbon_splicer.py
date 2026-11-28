@@ -437,44 +437,132 @@ def collect_clean_relaxed_transplants(
     return out
 
 
+def fixed_angle_heal_lp(
+    P_in: np.ndarray, rounds: int = 8, trust: float = 0.35, seed: int = 0
+) -> tuple[float, np.ndarray]:
+    """Exact fixed-angle sparse SciPy HiGHS LP that ALLOWS box expansion (`L + 0.65`) on round 0
+    so `-0.07.. -0.10` ribbon-splice seam overlaps legalize cleanly with ZERO crystal angle melt!
+    """
+    from scipy.optimize import linprog
+    from scipy.sparse import coo_matrix
+
+    Q = RE.normalize_to_origin(P_in)
+    n = len(Q)
+    rng = np.random.default_rng(seed)
+    for r_it in range(rounds):
+        tr = trust if r_it < 4 else 0.10
+        theta = Q[:, 2]
+        c = np.cos(theta)
+        s = np.sin(theta)
+        h = 0.5 * (np.abs(c) + np.abs(s))
+        L = float(max((Q[:, 0] + h).max(), (Q[:, 1] + h).max()))
+        pairs = cKDTree(Q[:, :2]).query_pairs(
+            1.42 + 2.0 * tr * math.sqrt(2.0), output_type="ndarray"
+        )
+        rows, cols, vals, rhs = [], [], [], []
+        if len(pairs) > 0:
+            i, j = pairs[:, 0], pairs[:, 1]
+            d = Q[j, :2] - Q[i, :2]
+            ux = np.column_stack([c[i], -s[i], c[j], -s[j]])
+            uy = np.column_stack([s[i], c[i], s[j], c[j]])
+            z = d[:, 0:1] * ux + d[:, 1:2] * uy
+            k = (np.abs(z) + rng.uniform(-1e-11, 1e-11, size=z.shape)).argmax(axis=1)
+            rr = np.arange(len(i))
+            sgn = np.where(z[rr, k] >= 0.0, 1.0, -1.0)
+            vx = sgn * ux[rr, k]
+            vy = sgn * uy[rr, k]
+            rad = (
+                0.5
+                * (
+                    1.0
+                    + np.abs(np.cos(theta[i] - theta[j]))
+                    + np.abs(np.sin(theta[i] - theta[j]))
+                )
+                + 5e-11
+            )
+            cc = np.column_stack([2 * i, 2 * i + 1, 2 * j, 2 * j + 1])
+            vv = np.column_stack([vx, vy, -vx, -vy])
+            rows.extend(np.repeat(rr, 4).tolist())
+            cols.extend(cc.ravel().tolist())
+            vals.extend(vv.ravel().tolist())
+            rhs.extend((-rad).tolist())
+        base_r = len(rhs)
+        for a in range(n):
+            ha = float(h[a])
+            r0 = base_r + 2 * a
+            rows.extend([r0, r0, r0 + 1, r0 + 1])
+            cols.extend([2 * a, 2 * n, 2 * a + 1, 2 * n])
+            vals.extend([1.0, -1.0, 1.0, -1.0])
+            rhs.extend([-ha, -ha])
+        A = coo_matrix((vals, (rows, cols)), shape=(len(rhs), 2 * n + 1)).tocsr()
+        obj = np.zeros(2 * n + 1, dtype=np.float64)
+        obj[-1] = 1.0
+        bounds = [
+            (max(float(h[k_i]), float(Q[k_i, dim]) - tr), float(Q[k_i, dim]) + tr)
+            for k_i in range(n)
+            for dim in (0, 1)
+        ] + [(math.sqrt(n), L + 0.65)]
+        res = linprog(
+            obj,
+            A_ub=A,
+            b_ub=np.asarray(rhs, dtype=np.float64),
+            bounds=bounds,
+            method="highs",
+            options={
+                "primal_feasibility_tolerance": 1e-10,
+                "dual_feasibility_tolerance": 1e-9,
+                "time_limit": 2.5,
+            },
+        )
+        if not res.success or res.x is None:
+            break
+        Qn = Q.copy()
+        Qn[:, :2] = res.x[:-1].reshape(n, 2)
+        Q = RE.normalize_to_origin(Qn)
+    return RE.side_exact(Q), Q
+
+
 def heal_raw_packing_job(args):
     tag, Qc_raw, seed = args
-    Q_lp, _ = w79a.fixed_angle_large_trust_lp_compact(
-        Qc_raw, rounds=26, init_trust=0.28
-    )
-    S_lp, ok_lp = RE.legal_side_if_valid(Q_lp, tol=1e-9)
-    if ok_lp:
-        try:
-            Q_c, S_c, ov_c = E.Compactor(Q_lp).compact()
-            if ov_c <= 2e-9 and S_c < S_lp:
-                Q_lp, S_lp = RE.normalize_to_origin(Q_c), float(S_c)
-        except Exception:
-            pass
-        return tag, float(S_lp), Q_lp
-    rq = RE.run_fq_quench_args(
-        Q_lp,
-        [
-            "--loosen",
-            "1.0020",
-            "--outer",
-            "26",
-            "--pit",
-            "400",
-            "--finish",
-            "--stag-w",
-            "0",
-            "--rmin",
-            "1e-12",
-            "--seed",
-            str(seed),
-            "--deadline",
-            "14.0",
-        ],
-        timeout_s=20.0,
-    )
-    if rq is not None:
-        return tag, float(rq[0]), rq[1]
-    return tag, float("inf"), None
+    best_S = float("inf")
+    best_Q = None
+    try:
+        S_lp, Q_lp = fixed_angle_heal_lp(Qc_raw, rounds=9, trust=0.35, seed=seed)
+        S_chk, mg_chk = fast_side_and_min_gap(Q_lp)
+        if mg_chk >= -1e-9:
+            best_S, best_Q = float(S_chk), Q_lp
+            try:
+                S2, Q2 = w51d.compact_deleted(Q_lp, max_iter=18, patience=2)
+                if math.isfinite(S2) and S2 < best_S:
+                    best_S, best_Q = float(S2), Q2
+            except Exception:
+                pass
+        rq = RE.run_fq_quench_args(
+            best_Q if best_Q is not None else Q_lp,
+            [
+                "--loosen",
+                "1.0055",
+                "--outer",
+                "28",
+                "--pit",
+                "420",
+                "--finish",
+                "--stag-w",
+                "0",
+                "--rmin",
+                "1e-12",
+                "--seed",
+                str(seed),
+                "--deadline",
+                "14.0",
+            ],
+            timeout_s=24.0,
+        )
+        if rq is not None and rq[0] < best_S:
+            best_S, best_Q = float(rq[0]), rq[1]
+    except Exception:
+        pass
+    return tag, best_S, best_Q
 
 
 def build_ribbon_candidates_for_target(

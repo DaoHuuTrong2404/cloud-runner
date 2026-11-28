@@ -1,0 +1,69 @@
+name: "Squares Math Wave 83B PIECEWISE DIAGONAL-RIBBON SPLICER (18 Shards 10..27 = 72 Idle Cores)"
+
+on:
+  workflow_dispatch:
+    inputs:
+      run_tag:
+        required: true
+        default: "w83b"
+        type: string
+      w83_run_id:
+        required: true
+        default: "46182174652"
+        type: string
+
+permissions:
+  actions: read
+  contents: read
+
+jobs:
+  wave83b_ribbon_splicer:
+    runs-on: ubuntu-latest
+    timeout-minutes: 35
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: ["10","11","12","13","14","15","16","17","18","19","20","21","22","23","24","25","26","27"]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: |
+          python3 -m pip install --upgrade pip
+          pip install numpy scipy numba highspy pandas
+      - name: Download W83 Megapool Bundle & Run Arm B Ribbon Splicer Shard
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          SHARD_ID: ${{ matrix.shard }}
+          W83_RUN_ID: ${{ inputs.w83_run_id }}
+        run: |
+          gh run download "${W83_RUN_ID}" --repo DaoHuuTrong2404/cloud-runner -n "w83-megapool-bundle" -D .
+          tar -xf megapool_w83.tar
+          mkdir -p "artifacts/w83b_${SHARD_ID}" /tmp/sq_w83_ds /tmp/sq_bins
+          chmod +x pool/bins/*
+          ln -sf "$(pwd)/pool/bins/"* /tmp/sq_bins/
+          ln -sf "$(pwd)/squares_math/seeds/pub_base_v5.npz" /tmp/sq_w83_ds/pub_base_v5.npz
+          ln -sf "$(pwd)/squares_math/seeds/frontier_targets_public.json" /tmp/sq_w83_ds/frontier_targets_public.json
+          ln -sf "$(pwd)/squares_math/tools/"*.py /tmp/sq_w83_ds/
+          export SQ_DS_DIR="/tmp/sq_w83_ds"
+          export FQ_BIN="/tmp/sq_bins/fq"
+          export PACKER_BIN="/tmp/sq_bins/packer"
+          export ANNEAL_BIN="/tmp/sq_bins/anneal"
+          export HARDEN_BIN="/tmp/sq_bins/harden"
+          export SANTA_GA_BIN="/tmp/sq_bins/santa_ga"
+          timeout -s KILL 1840s python3 -u squares_math/workers/w83_gav8_raw_rescue_and_ribbon_splicer.py \
+            --union-npz /tmp/sq_w83_ds/pub_base_v5.npz \
+            --win-glob "pool/wins/**/*.npz" \
+            --frontier-json /tmp/sq_w83_ds/frontier_targets_public.json \
+            --shard "$SHARD_ID" --num-shards 40 --procs 4 --budget-sec 1720 \
+            --seed-off 6050000 \
+            --out-npz "artifacts/w83b_${SHARD_ID}/w83b_rib_s${SHARD_ID}.npz" || true
+          ls -lh "artifacts/w83b_${SHARD_ID}"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: ${{ inputs.run_tag }}-w83b-${{ matrix.shard }}
+          path: artifacts/w83b_${{ matrix.shard }}
+          if-no-files-found: warn
+          retention-days: 7
