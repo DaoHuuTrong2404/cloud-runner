@@ -1,0 +1,128 @@
+name: Squares Wave 83 Raw santa_ga v8 Rescue & Piecewise Ribbon Splicer
+
+on:
+  workflow_dispatch:
+    inputs:
+      run_tag:
+        description: "Run tag"
+        required: false
+        default: "w83"
+      w82_run_id:
+        description: "Wave 82 run ID to chain megapool_w82 + w82 wins"
+        required: false
+        default: "46178397770"
+
+permissions:
+  contents: read
+  actions: read
+
+jobs:
+  consolidate_w83_megapool:
+    runs-on: ubuntu-latest
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - name: Consolidate W82 wins into megapool_w83.tar
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          W82_RUN_ID: ${{ inputs.w82_run_id }}
+        run: |
+          set -e
+          mkdir -p /tmp/prev_pool /tmp/w82_raw /tmp/merged_pool
+          if [ -n "$W82_RUN_ID" ]; then
+            gh run download "$W82_RUN_ID" --repo "${{ github.repository }}" --pattern "megapool_w82" --dir /tmp/prev_pool || true
+            if [ -f /tmp/prev_pool/megapool_w82/megapool_w82.tar ]; then
+              tar -xf /tmp/prev_pool/megapool_w82/megapool_w82.tar -C /tmp/merged_pool
+            fi
+            gh run download "$W82_RUN_ID" --repo "${{ github.repository }}" --pattern "w82_*_shard_*" --dir /tmp/w82_raw || true
+            find /tmp/w82_raw -name "*.npz" -exec cp -f {} /tmp/merged_pool/ \; || true
+          fi
+          echo "Consolidated NPZ count in megapool_w83: $(ls -1 /tmp/merged_pool/*.npz 2>/dev/null | wc -l)"
+          tar -cf /tmp/megapool_w83.tar -C /tmp/merged_pool .
+      - uses: actions/upload-artifact@v4
+        with:
+          name: megapool_w83
+          path: /tmp/megapool_w83.tar
+          retention-days: 5
+
+  wave83_rescue_and_ribbon_splicer:
+    needs: consolidate_w83_megapool
+    runs-on: ubuntu-latest
+    timeout-minutes: 39
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39]
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Cache Python & Rust toolchains + compiled fq_crate v8 binaries
+        id: cache-deps
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cache/pip
+            squares_math/fq_crate/target/release/fq_quench
+            squares_math/fq_crate/target/release/santa_ga
+          key: sq-w83-deps-${{ runner.os }}-${{ hashFiles('squares_math/fq_crate/src/**', 'squares_math/fq_crate/Cargo.toml') }}
+          restore-keys: |
+            sq-w83-deps-${{ runner.os }}-
+            sq-w82-deps-${{ runner.os }}-
+            sq-w78-deps-${{ runner.os }}-
+
+      - name: Install Scientific + HiGHS + Numba stack & Build Rust fq_crate v8
+        run: |
+          pip install --quiet numpy scipy pandas highspy mpmath numba
+          if [ ! -x squares_math/fq_crate/target/release/fq_quench ] || [ ! -x squares_math/fq_crate/target/release/santa_ga ]; then
+            cargo build --release --manifest-path squares_math/fq_crate/Cargo.toml
+          fi
+          mkdir -p /tmp/sq_bins
+          cp squares_math/fq_crate/target/release/fq_quench /tmp/sq_bins/
+          cp squares_math/fq_crate/target/release/santa_ga /tmp/sq_bins/
+          chmod +x /tmp/sq_bins/*
+
+      - name: Download Consolidated Megapool Artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: megapool_w83
+          path: /tmp/megapool_dl
+
+      - name: Unpack Base Submission & Consolidated Pool
+        run: |
+          mkdir -p /tmp/base /tmp/prev_wins /tmp/out
+          python -c "import tarfile; tarfile.open('squares_math/seeds/base_submission_r8.tar.gz').extractall('/tmp/base')"
+          tar -xf /tmp/megapool_dl/megapool_w83.tar -C /tmp/prev_wins
+          echo "Loaded $(ls -1 /tmp/prev_wins/*.npz 2>/dev/null | wc -l) consolidated prior NPZ files"
+
+      - name: Warm up Numba JIT cache once before worker fork
+        run: |
+          python -c "import sys; sys.path.insert(0, 'squares_math/tools'); import sq_engine as E, numpy as np; P=np.array([[0.5,0.5,0.0],[1.6,0.5,0.1]]); E.Compactor(P).compact()"
+
+      - name: Run Wave 83 Rescue + Piecewise Ribbon Splicer + Relaxed Transplant Worker (30.5 min budget)
+        run: |
+          export FQ_QUENCH_BIN="/tmp/sq_bins/fq_quench"
+          export SANTA_GA_BIN="/tmp/sq_bins/santa_ga"
+          python -u squares_math/workers/w83_gav8_raw_rescue_and_ribbon_splicer.py \
+            --base-csv /tmp/base/submission.csv \
+            --extra-npz-glob "/tmp/prev_wins/*.npz" \
+            --out-npz "/tmp/out/w83_s${{ matrix.shard }}.npz" \
+            --shard ${{ matrix.shard }} \
+            --num-shards 40 \
+            --procs 4 \
+            --max-minutes 30.5
+
+      - name: Upload Wave 83 Shard Artifact
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: w83_${{ inputs.run_tag }}_shard_${{ matrix.shard }}
+          path: /tmp/out/*.npz
+          if-no-files-found: ignore
+          retention-days: 7
