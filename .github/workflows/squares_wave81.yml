@@ -1,0 +1,98 @@
+name: "Squares Math Wave 81 WELD-UNLOCKED UNINTERRUPTED HOPPER + QUARANTINED NEW-BASIN SANTA-GA v8 KILLSHOT (20 Ultra-Tight Targets x 2 Shards = 160 Free Cores!)"
+
+on:
+  workflow_dispatch:
+    inputs:
+      run_tag:
+        required: true
+        default: "w81"
+        type: string
+      w80_run_id:
+        required: true
+        default: "46172350604"
+        type: string
+
+permissions:
+  actions: read
+  contents: read
+
+jobs:
+  consolidate_w81_megapool:
+    runs-on: ubuntu-latest
+    timeout-minutes: 18
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Consolidate W80 wins into megapool_w81.tar
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          gh run download "${{ inputs.w80_run_id }}" --repo DaoHuuTrong2404/cloud-runner -n "w80-megapool-bundle" -D .
+          tar -xf megapool_w80.tar
+          rm -f megapool_w80.tar
+          mkdir -p pool/wins/pub_seeds pool/wins/w80
+          cp -f squares_math/seeds/pub_v*_public_wins.npz pool/wins/pub_seeds/ || true
+          gh run download "${{ inputs.w80_run_id }}" --repo DaoHuuTrong2404/cloud-runner -p "w80-w80-*" -D pool/wins/w80 || true
+          echo "Win NPZs: $(find pool/wins -name '*.npz' | wc -l) | Gadget NPZs: $(find pool/gadgets -name '*.npz' | wc -l)"
+          tar -cf megapool_w81.tar pool/bins pool/wins pool/gadgets pool/dp_cache.npz
+          ls -lh megapool_w81.tar
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ inputs.run_tag }}-megapool-bundle
+          path: megapool_w81.tar
+          retention-days: 7
+
+  wave81_quarantined_unlocked_killshot:
+    needs: consolidate_w81_megapool
+    runs-on: ubuntu-latest
+    timeout-minutes: 37
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: ["0","1","2","3","4","5","6","7","8","9","10","11","12","13","14","15","16","17","18","19","20","21","22","23","24","25","26","27","28","29","30","31","32","33","34","35","36","37","38","39"]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: |
+          python3 -m pip install --upgrade pip
+          pip install numpy scipy numba highspy pandas
+      - uses: actions/download-artifact@v4
+        with:
+          name: ${{ inputs.run_tag }}-megapool-bundle
+          path: .
+      - name: Run Wave 81 160-Core Weld-Unlocked Uninterrupted Hopper + Quarantined Santa-GA v8 Killshot!
+        env:
+          SHARD_ID: ${{ matrix.shard }}
+        run: |
+          tar -xf megapool_w81.tar
+          mkdir -p "artifacts/w81_${SHARD_ID}" /tmp/sq_w81_ds /tmp/sq_bins
+          chmod +x pool/bins/*
+          ln -sf "$(pwd)/pool/bins/"* /tmp/sq_bins/
+          ln -sf "$(pwd)/squares_math/seeds/pub_base_v5.npz" /tmp/sq_w81_ds/pub_base_v5.npz
+          ln -sf "$(pwd)/squares_math/seeds/frontier_targets_public.json" /tmp/sq_w81_ds/frontier_targets_public.json
+          ln -sf "$(pwd)/squares_math/tools/"*.py /tmp/sq_w81_ds/
+          export SQ_DS_DIR="/tmp/sq_w81_ds"
+          export FQ_BIN="/tmp/sq_bins/fq"
+          export PACKER_BIN="/tmp/sq_bins/packer"
+          export ANNEAL_BIN="/tmp/sq_bins/anneal"
+          export HARDEN_BIN="/tmp/sq_bins/harden"
+          export SANTA_GA_BIN="/tmp/sq_bins/santa_ga"
+          timeout -s KILL 1960s python3 -u squares_math/workers/w81_unlocked_hopper_quarantined_basin_killshot.py \
+            --union-npz /tmp/sq_w81_ds/pub_base_v5.npz \
+            --win-glob "pool/wins/**/*.npz" \
+            --frontier-json /tmp/sq_w81_ds/frontier_targets_public.json \
+            --shard "$SHARD_ID" --num-shards 40 --procs 4 --budget-sec 1840 \
+            --seed-off 5650000 \
+            --out-npz "artifacts/w81_${SHARD_ID}/w81_qk_s${SHARD_ID}.npz" || true
+          ls -lh "artifacts/w81_${SHARD_ID}"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: ${{ inputs.run_tag }}-w81-${{ matrix.shard }}
+          path: artifacts/w81_${{ matrix.shard }}
+          if-no-files-found: warn
+          retention-days: 7
